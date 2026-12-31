@@ -1,0 +1,64 @@
+name: Host lift, build and CTests
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ['README.md', '**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['README.md', '**/*.md', 'docs/**']
+  workflow_dispatch:
+
+jobs:
+  lift-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang zlib1g-dev p7zip-full \
+            libegl1-mesa-dev libgl1-mesa-dev python3-pip
+          python3 -m pip install --break-system-packages pefile capstone
+
+      - name: Download retail archive from assets-wwk release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/wwk-archive /tmp/wwk
+          gh release download assets-wwk --dir /tmp/wwk-archive --pattern "*.7z"
+          for arc in /tmp/wwk-archive/*.7z; do
+            7z x "$arc" -o/tmp/wwk -y > /dev/null
+          done
+          RETAIL="$(dirname "$(find /tmp/wwk -iname 'Westward_Kingdoms.exe' | head -n 1)")"
+          echo "RETAIL=${RETAIL}" >> "$GITHUB_ENV"
+          ls -la "${RETAIL}"
+
+      - name: Gate 0 Verify pinned retail hashes
+        run: |
+          python3 tools/verify_assets.py --dir "$RETAIL" --dump-imports work
+
+      - name: Gate 1 Static Lift & Gate 2 Completeness Audit
+        run: |
+          python3 tools/wwk_lift.py "$RETAIL/Westward_Kingdoms.exe" -o generated --retail-dir "$RETAIL" --tus 20
+          python3 tools/audit_lift.py generated/exe/recomp_manifest.json runtime --exe "$RETAIL/Westward_Kingdoms.exe"
+
+      - name: Configure & Build (-O3)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DWW_OPT_LEVEL="-O3" \
+            -DWW_ASSETS="$RETAIL"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run all 9 mandatory host CTests
+        run: |
+          ctest --test-dir build --output-on-failure -j2
+
+      - name: Upload host binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: wwk-host
+          path: build/wwk_host
+          if-no-files-found: warn
